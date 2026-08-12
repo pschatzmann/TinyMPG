@@ -193,6 +193,41 @@ FFmpeg's `simple_idct`) remains a possible future optimization beyond
 `float` if a given use case still needs more throughput, but is deferred
 until profiling shows it's actually needed.
 
+### x86 (desktop) numbers
+
+All the numbers above are ESP32-only. `test/native/bench_native.cpp` is
+the desktop counterpart - same embedded clip
+(`examples/DecodeFromProgmem/mpg_test_clip.h`) and same synthetic
+gradient/repetition counts as `examples/EncodeSyntheticFrame`, just timed
+with `std::chrono::steady_clock` instead of Arduino's `micros()`. It's
+not a correctness test (no assertions), so it isn't part of `ctest` -
+build/run it manually:
+
+```
+cmake --build build --target bench_native
+./build/test/native/bench_native
+```
+
+Measured on the development machine (Intel Core i7-4650U @ 1.70GHz,
+x86_64 Linux, g++ 13.3.0, `-O2`), `float` transforms (post-conversion):
+
+```
+Decoded 90 frame(s) over 30 repetition(s) of the clip.
+Per-frame decode time: avg=517 us (1934.2 fps), min=0 us, max=2149 us (465.3 fps)
+Encoded 120 frame(s) over 30 repetition(s) of the sequence.
+Per-frame encode time: avg=1846 us (541.7 fps), min=1092 us (915.8 fps), max=3371 us (296.6 fps)
+```
+
+Both are two to three orders of magnitude faster than the ESP32 figures
+above (decode avg ~35ms → ~0.5ms, encode avg ~87ms → ~1.8ms) - expected,
+given a desktop x86 CPU clocked several times higher than the ESP32's
+240MHz Xtensa LX6, with full hardware `double` support (irrelevant here
+since this codebase no longer uses `double`, see above) and generally
+far more capable branch prediction/cache/pipelining for this kind of
+scalar per-block work. Like the ESP32 numbers, this reflects only one
+specific desktop CPU - re-run `bench_native` locally for your own
+machine's numbers rather than assuming these transfer.
+
 ### Impact of picture type (I vs. P/B) on these numbers
 
 Both benchmarks above measure **I-frame-only** streams, which is the

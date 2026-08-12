@@ -23,3 +23,12 @@ foreach(test_name ${TINYMPG_TESTS})
     set_tests_properties(${test_name} PROPERTIES
         WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
 endforeach()
+
+# Native x86 counterpart of examples/DecodeFromProgmem's and
+# examples/EncodeSyntheticFrame's built-in ESP32 benchmarks (see
+# bench_native.cpp) - reports real desktop timing for
+# docs/memory-budget.md's Performance section. Not a correctness test, so
+# not added to ctest above; build/run it manually.
+add_executable(bench_native EXCLUDE_FROM_ALL bench_native.cpp)
+target_link_libraries(bench_native PRIVATE TinyMPG)
+target_compile_options(bench_native PRIVATE -O2)

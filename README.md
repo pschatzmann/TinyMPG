@@ -11,15 +11,19 @@ You can also use this library for the compression of images: Compared with raw R
 
 ## Performance
 
-Measured on real hardware, QCIF (176x144), ESP32 (no PSRAM), **both test
-clips are all I-frames** (worst case - see below):
+Measured, not estimated, QCIF (176x144), **both test clips are all
+I-frames** (worst case - see below):
 
-| | fps |
-|---|---|
-| Decoding (`examples/DecodeFromProgmem`) | 11.1 |
-| Encoding (`examples/EncodeSyntheticFrame`, `qscale=8`) | 11.5 |
+| Board | Decoding fps (`examples/DecodeFromProgmem`) | Encoding fps (`examples/EncodeSyntheticFrame`, `qscale=8`) |
+|---|---|---|
+| ESP32 (no PSRAM) | 11.1 | 11.5 |
+| x86 (desktop, `-O2`) | ~1900 | ~540 |
 
-See [Memory budget](docs/memory-budget.md#performance-measured-real-hardware)
+The x86 column is `test/native/bench_native.cpp` (same clip/gradient and
+repetition counts as the ESP32 examples, just timed with
+`std::chrono`) - build/run it with `cmake --build build --target
+bench_native && ./build/test/native/bench_native`. See
+[Memory budget](docs/memory-budget.md#performance-measured-real-hardware)
 for full details.
 
 ## Containers
