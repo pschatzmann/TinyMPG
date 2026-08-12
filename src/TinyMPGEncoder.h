@@ -35,11 +35,17 @@ namespace tinympg {
  * `dst` in that case) rather than exposing EncodeStatus directly on the
  * hot path - lastStatus() is there for callers that want the specific
  * reason.
+ * @note: the Allocator template parameter is unused in this intra-only encoder,
+ * but is kept for API symmetry with TinyMPGDecoder and future expansion
  */
+template <typename Allocator = StdAllocator<uint8_t>>
 class TinyMPGEncoder {
  public:
-  /// See Encoder::setSize() - must be called (successfully) before encodeFrame().
-  bool setSize(int width, int height) { return encoder_.setSize(width, height); }
+  /// See Encoder::setSize() - must be called (successfully) before
+  /// encodeFrame().
+  bool setSize(int width, int height) {
+    return encoder_.setSize(width, height);
+  }
   int width() const { return encoder_.width(); }
   int height() const { return encoder_.height(); }
 
@@ -64,11 +70,12 @@ class TinyMPGEncoder {
    * lastStatus() for which. Nothing usable is written to `dst` on
    * failure, same convention as TinyH264Encoder::encodeFrame().
    */
-  size_t encodeFrame(const uint8_t* srcY, const uint8_t* srcU, const uint8_t* srcV,
-                      uint8_t* dst, size_t dstCapacity) {
+  size_t encodeFrame(const uint8_t* srcY, const uint8_t* srcU,
+                     const uint8_t* srcV, uint8_t* dst, size_t dstCapacity) {
     int strideY = encoder_.width();
     int strideC = encoder_.width() / 2;
-    return encodeFrameExplicit(srcY, strideY, srcU, srcV, strideC, dst, dstCapacity);
+    return encodeFrameExplicit(srcY, strideY, srcU, srcV, strideC, dst,
+                               dstCapacity);
   }
 
   /**
@@ -76,16 +83,17 @@ class TinyMPGEncoder {
    * row padding (e.g. a camera driver's own buffer layout) instead of
    * tightly-packed rows.
    */
-  size_t encodeFrameExplicit(const uint8_t* srcY, int srcStrideY, const uint8_t* srcU,
-                              const uint8_t* srcV, int srcStrideC, uint8_t* dst,
-                              size_t dstCapacity) {
+  size_t encodeFrameExplicit(const uint8_t* srcY, int srcStrideY,
+                             const uint8_t* srcU, const uint8_t* srcV,
+                             int srcStrideC, uint8_t* dst, size_t dstCapacity) {
     size_t n = 0;
-    lastStatus_ = encoder_.encodePicture(srcY, srcStrideY, srcU, srcV, srcStrideC, dst,
-                                          dstCapacity, &n);
+    lastStatus_ = encoder_.encodePicture(srcY, srcStrideY, srcU, srcV,
+                                         srcStrideC, dst, dstCapacity, &n);
     return lastStatus_ == EncodeStatus::kOk ? n : 0;
   }
 
-  /// The EncodeStatus of the most recent encodeFrame()/encodeFrameExplicit() call.
+  /// The EncodeStatus of the most recent encodeFrame()/encodeFrameExplicit()
+  /// call.
   EncodeStatus lastStatus() const { return lastStatus_; }
 
  private:
