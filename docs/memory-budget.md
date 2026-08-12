@@ -193,6 +193,45 @@ FFmpeg's `simple_idct`) remains a possible future optimization beyond
 `float` if a given use case still needs more throughput, but is deferred
 until profiling shows it's actually needed.
 
+### STM32H750VBT6
+
+`examples/DecodeFromProgmem`, unmodified, on an STM32H750VBT6 (Cortex-M7
+@ 480MHz) - same 176x144 I-frame clip, 30 repetitions:
+
+```
+Frame 89: 176x144, average luma=126, decode time=4390 us (227.8 fps)
+Frame 90: 176x144, average luma=126, decode time=1 us (1000000.0 fps)
+Decoded 90 frame(s) over 30 repetition(s) of the clip.
+Per-frame decode time: avg=9595 us (104.2 fps), min=0 us, max=24909 us (40.1 fps)
+Free heap after decode: (not available on this core)
+```
+
+Same reorder-buffer pattern as the ESP32/x86 numbers (a near-zero
+release iteration followed by one that pays for real transform work,
+here 4390us/24909us depending on position in the loop) - the real
+per-decoded-picture cost is the **24909 us (40.1 fps) max**, not the
+9595us average. Faster than the ESP32 (40.1 fps vs 11.1 fps max) despite
+a similar-generation Cortex-M core, consistent with the M7's higher
+480MHz clock and single-cycle hardware FPU. `ESP.getFreeHeap()` has no
+STM32 equivalent, so free-heap reporting is unavailable on this core (see
+`DecodeFromProgmem`'s own `printFreeHeap()` fallback) - no heap number to
+report here.
+
+`examples/EncodeSyntheticFrame`, unmodified, on the same board, same
+176x144/`qscale=8` synthetic gradient, 30 repetitions -
+
+```
+Encoded 120 frame(s) over 30 repetition(s) of the sequence.
+Per-frame encode time: avg=22943 us (43.6 fps), min=22739 us (44.0 fps), max=23134 us (43.2 fps)
+Free heap after encode: (not available on this core)
+```
+
+Tight min/max spread, same as the ESP32/x86 encode-side numbers above -
+expected, since the encoder does the same fixed amount of transform work
+every picture (no reorder buffer to skew individual frames). Faster than
+the ESP32 (43.6 fps vs 11.5 fps avg), consistent with the same clock/FPU
+advantage seen on the decode side.
+
 ### x86 (desktop) numbers
 
 All the numbers above are ESP32-only. `test/native/bench_native.cpp` is

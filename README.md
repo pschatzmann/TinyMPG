@@ -17,7 +17,13 @@ I-frames** (worst case - see below):
 | Board | Decoding fps (`examples/DecodeFromProgmem`) | Encoding fps (`examples/EncodeSyntheticFrame`, `qscale=8`) |
 |---|---|---|
 | ESP32 (no PSRAM) | 11.1 | 11.5 |
+| STM32H750VBT6 | 40.1 | 43.6 |
 | x86 (desktop, `-O2`) | ~1900 | ~540 |
+
+Decoding fps is the real per-decoded-picture cost (worst-case within the
+benchmark, i.e. `1000000 / max_us`), not the reorder-buffer-diluted
+average - see [Memory budget](docs/memory-budget.md#performance-measured-real-hardware)
+for the full per-frame breakdown behind each row.
 
 The x86 column is `test/native/bench_native.cpp` (same clip/gradient and
 repetition counts as the ESP32 examples, just timed with
