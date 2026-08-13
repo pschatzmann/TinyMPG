@@ -1,5 +1,9 @@
 #pragma once
 #include "encoder/mpg_encoder.h"
+#include "StdAllocator.h"
+#ifdef ESP32
+#include "PSRAMAllocatorESP32.h"
+#endif
 
 /*
  * TinyMPGEncoder: a minimal, header-only intra-only MPEG-1 (ISO/IEC
@@ -11,7 +15,7 @@
  * Usage:
  *   using namespace tinympg;
  *
- *   TinyMPGEncoder encoder;
+ *   TinyMPGEncoder<> encoder;
  *   encoder.setSize(176, 144);  // must be a multiple of 16
  *   encoder.setQp(8);           // 1-31, lower = higher quality/larger output
  *   uint8_t bitstream[65536];
@@ -22,8 +26,16 @@
  *   // header + picture_header + slices) - decodable by TinyMPGDecoder,
  *   // ffmpeg, or any conformant MPEG-1 decoder.
  *
- * No Allocator template parameter - see encoder/mpg_encoder.h's file
- * comment for why an intra-only encoder needs no picture buffer at all.
+ * The Allocator template parameter (default StdAllocator<uint8_t>, see
+ * StdAllocator.h) is only used for the small YUV 4:2:0 scratch buffers
+ * the encodeFrameRgb888()/encodeFrameRgb666()/encodeFrameRgb565()/
+ * encodeFrameYuv422() convenience overloads convert into before encoding -
+ * encodeFrame()/encodeFrameExplicit() themselves still never allocate
+ * (see encoder/mpg_encoder.h's file comment), matching this library's
+ * decode-side hot-path philosophy for the plain YUV-in path. Pass a
+ * custom allocator (e.g. PSRAMAllocatorESP32<uint8_t> on ESP32) to place
+ * those scratch planes in PSRAM instead of the default heap, the same
+ * way TinyMPGDecoder's own Allocator parameter works.
  */
 
 namespace tinympg {
@@ -63,6 +75,11 @@ class TinyMPGEncoder {
   /// See Encoder::setFrameRate().
   void setFrameRate(int fps) { encoder_.setFrameRate(fps); }
 
+  /// See Encoder::setPackedStride() - only relevant to the encodeFrameRgb888()/
+  /// encodeFrameRgb666()/encodeFrameRgb565()/encodeFrameYuv422() overloads below.
+  void setPackedStride(int stride) { encoder_.setPackedStride(stride); }
+  int packedStride() const { return encoder_.packedStride(); }
+
   /**
    * Encodes one picture from raw YUV 4:2:0 planar source data into `dst`.
    * Returns the number of bytes written, or 0 on failure (setSize()/
@@ -96,8 +113,59 @@ class TinyMPGEncoder {
   /// call.
   EncodeStatus lastStatus() const { return lastStatus_; }
 
+  /**
+   * Same as encodeFrame(), for RGB888 source data (3 bytes/pixel, R/G/B
+   * order - matches TinyMPGDecoder::toRGB888()'s convention) instead of
+   * separate YUV planes. Converts internally to YUV 4:2:0 (see
+   * encoder/mpg_color_convert.h) before encoding - a real, if modest,
+   * precision loss on top of the usual DCT quantization, not a lossless
+   * passthrough. Row stride defaults to `width()*3` (tightly packed)
+   * unless overridden via setPackedStride().
+   */
+  size_t encodeFrameRgb888(const uint8_t* rgb, uint8_t* dst, size_t dstCapacity) {
+    size_t n = 0;
+    lastStatus_ = encoder_.encodeFrameRgb888(rgb, dst, dstCapacity, &n);
+    return lastStatus_ == EncodeStatus::kOk ? n : 0;
+  }
+
+  /**
+   * Same as encodeFrame(), for RGB666 source data (3 bytes/pixel, each
+   * byte's 6 significant bits left-justified in bits 7:2 - matches
+   * TinyMPGDecoder::toRGB666()'s convention). Row stride defaults to
+   * `width()*3` (tightly packed) unless overridden via setPackedStride().
+   */
+  size_t encodeFrameRgb666(const uint8_t* rgb666, uint8_t* dst, size_t dstCapacity) {
+    size_t n = 0;
+    lastStatus_ = encoder_.encodeFrameRgb666(rgb666, dst, dstCapacity, &n);
+    return lastStatus_ == EncodeStatus::kOk ? n : 0;
+  }
+
+  /**
+   * Same as encodeFrame(), for RGB565 source data (uint16_t/pixel, 5-6-5
+   * packed - matches TinyMPGDecoder::toRGB565()'s convention). Row
+   * stride (in uint16_t entries) defaults to `width()` (tightly packed)
+   * unless overridden via setPackedStride().
+   */
+  size_t encodeFrameRgb565(const uint16_t* rgb565, uint8_t* dst, size_t dstCapacity) {
+    size_t n = 0;
+    lastStatus_ = encoder_.encodeFrameRgb565(rgb565, dst, dstCapacity, &n);
+    return lastStatus_ == EncodeStatus::kOk ? n : 0;
+  }
+
+  /**
+   * Same as encodeFrame(), for YUYV-order packed YUV 4:2:2 source data
+   * (Y0 U0 Y1 V0 per horizontal pixel pair - the common camera-module
+   * convention, e.g. OV2640/OV7670 output). Row stride defaults to
+   * `width()*2` (tightly packed) unless overridden via setPackedStride().
+   */
+  size_t encodeFrameYuv422(const uint8_t* yuyv, uint8_t* dst, size_t dstCapacity) {
+    size_t n = 0;
+    lastStatus_ = encoder_.encodeFrameYuv422(yuyv, dst, dstCapacity, &n);
+    return lastStatus_ == EncodeStatus::kOk ? n : 0;
+  }
+
  private:
-  Encoder encoder_;
+  Encoder<Allocator> encoder_;
   EncodeStatus lastStatus_ = EncodeStatus::kInvalidSize;
 };
 

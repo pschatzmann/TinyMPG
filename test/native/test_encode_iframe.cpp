@@ -109,7 +109,7 @@ int main() {
   const uint8_t* srcU = srcY + (size_t)width * height;
   const uint8_t* srcV = srcU + (size_t)(width / 2) * (height / 2);
 
-  TinyMPGEncoder enc;
+  TinyMPGEncoder<> enc;
   assert(enc.setSize(width, height));
   assert(enc.setQp(kQscale));
 

@@ -10,6 +10,7 @@ set(TINYMPG_TESTS
     test_decode_bframe
     test_alloc_failure
     test_encode_iframe
+    test_encode_rgb
     test_decode_resumed_input
 )
 

@@ -128,7 +128,7 @@ static void makeTestPattern(int shiftX) {
 }
 
 static void runEncodeBenchmark() {
-  TinyMPGEncoder encoder;
+  TinyMPGEncoder<> encoder;
   if (!encoder.setSize(kWidth, kHeight) || !encoder.setQp(kQp)) {
     fprintf(stderr, "encode benchmark: setSize()/setQp() failed\n");
     return;

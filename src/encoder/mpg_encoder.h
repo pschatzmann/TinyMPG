@@ -2,10 +2,13 @@
 #include <stdint.h>
 #include <stddef.h>
 #include "mpg_bitwriter.h"
+#include "mpg_color_convert.h"
 #include "mpg_headers_write.h"
 #include "mpg_macroblock_encode.h"
+#include "../common/mpg_frame.h"
 #include "../common/mpg_tables.h"
 #include "../mpg_config.h"
+#include "../StdAllocator.h"
 
 /*
  * Header-only. Top-level intra-only MPEG-1 encoder: sequence_header +
@@ -15,16 +18,19 @@
  * documented scope decision, not a missing feature).
  *
  * Unlike Decoder<Allocator> (decoder/mpg_decoder.h), this class holds *no*
- * picture buffer and needs no Allocator template parameter at all: MPEG-1
- * intra macroblocks have no spatial prediction (docs/scope.md's Phase A
- * section) and this encoder never reconstructs a picture to predict a
- * later one from (there is no later one to predict, and no rate-control
- * feedback loop yet either - see the same section's "open decisions").
- * Every macroblock is encoded directly from the caller's own source
- * planes into the output bitstream, with only a few bytes of per-slice
- * state (the three DC predictors) threaded through - no heap allocation
- * anywhere in this class, matching this library's decode-side hot-path
- * philosophy even more literally than the decoder itself needs to.
+ * reconstructed picture buffer: MPEG-1 intra macroblocks have no spatial
+ * prediction (docs/scope.md's Phase A section) and this encoder never
+ * reconstructs a picture to predict a later one from (there is no later
+ * one to predict, and no rate-control feedback loop yet either - see the
+ * same section's "open decisions"). Every macroblock is encoded directly
+ * from the caller's own source planes into the output bitstream, with
+ * only a few bytes of per-slice state (the three DC predictors) threaded
+ * through - no heap allocation in encodePicture() itself, matching this
+ * library's decode-side hot-path philosophy even more literally than the
+ * decoder itself needs to. The Allocator template parameter is only used
+ * for the small YUV 4:2:0 scratch buffers the encodeFrameRgb888()/
+ * encodeFrameRgb666()/encodeFrameRgb565()/encodeFrameYuv422() convenience
+ * overloads convert into before handing off to encodePicture().
  *
  * Every encodePicture() call writes a complete, independently-decodable
  * unit (its own sequence_header/group_of_pictures_header/picture_header,
@@ -46,11 +52,15 @@ enum class EncodeStatus {
  * Intra-only MPEG-1 (Phase 1 encoder, see docs/scope.md) encoder: call
  * setSize()/setQp() once, then encodePicture() once per picture (or once
  * total, for the "compress a single image" use case README.md mentions).
- * Not templated on Allocator - see this file's own comment for why there
- * is nothing here for one to allocate; a future phase adding RGB/YUV422
- * source convenience overloads (mirroring TinyH264Encoder's own) would be
- * the first thing that might need one, for conversion scratch buffers.
+ * `Allocator` (default StdAllocator<uint8_t>, see StdAllocator.h) is only
+ * used for the small YUV 4:2:0 scratch buffers the encodeFrameRgb888()/
+ * encodeFrameRgb666()/encodeFrameRgb565()/encodeFrameYuv422() convenience
+ * overloads convert into before handing off to encodePicture() - plain
+ * encodePicture() itself still never allocates (see this file's own
+ * comment above), matching this library's decode-side hot-path
+ * philosophy for the codec-only path.
  */
+template <typename Allocator = StdAllocator<uint8_t>>
 class Encoder {
  public:
   /**
@@ -123,6 +133,94 @@ class Encoder {
   }
 
   /**
+   * Overrides the row stride the encodeFrameRgb888()/encodeFrameRgb666()/
+   * encodeFrameRgb565()/encodeFrameYuv422() convenience overloads assume
+   * for their packed source buffer, for source planes with row padding
+   * (e.g. a camera driver's own buffer layout) instead of the
+   * tightly-packed default each of those methods documents. The unit is
+   * whatever that specific overload's own source pointer type is (bytes
+   * for RGB888/RGB666/YUYV, uint16_t entries for RGB565) - only one
+   * override is stored at a time, so set it again (or back to 0) before
+   * switching which overload you call next. Pass 0 to restore the
+   * tightly-packed default.
+   */
+  void setPackedStride(int stride) { packedStride_ = stride; }
+  int packedStride() const { return packedStride_; }
+
+  /**
+   * Encodes one picture from RGB888 source data (3 bytes/pixel, R/G/B
+   * order - matches decoder/mpg_rgb.h's toRGB888() convention) instead of
+   * separate YUV planes. Converts internally to YUV 4:2:0 (see
+   * mpg_color_convert.h) before encoding - a real, if modest, precision
+   * loss on top of the usual DCT quantization, not a lossless passthrough.
+   * Row stride defaults to `width()*3` (tightly packed) unless overridden
+   * via setPackedStride(). Requires a prior successful setSize()/setQp()
+   * call, same as encodePicture(); returns kInvalidSize if either wasn't
+   * called (or setSize() failed, or the scratch buffer allocation itself
+   * failed - out of memory, see StdAllocator.h) and any other
+   * encodePicture() failure reason otherwise, through the returned
+   * EncodeStatus.
+   */
+  EncodeStatus encodeFrameRgb888(const uint8_t* rgb, uint8_t* dst, size_t dstCapacity,
+                                  size_t* bytesWritten) {
+    if (!ensureScratch()) return fail(bytesWritten, EncodeStatus::kInvalidSize);
+    int stride = packedStride_ != 0 ? packedStride_ : width_ * 3;
+    convertRgb888ToYuv420(rgb, stride, width_, height_, scratchY_.data(), width_,
+                           scratchU_.data(), scratchV_.data(), width_ / 2);
+    return encodePicture(scratchY_.data(), width_, scratchU_.data(), scratchV_.data(),
+                          width_ / 2, dst, dstCapacity, bytesWritten);
+  }
+
+  /**
+   * Same as encodeFrameRgb888(), for RGB666 source data (3 bytes/pixel,
+   * each byte's 6 significant bits left-justified in bits 7:2 - matches
+   * decoder/mpg_rgb.h's toRGB666() convention). Row stride defaults to
+   * `width()*3` (tightly packed) unless overridden via setPackedStride().
+   */
+  EncodeStatus encodeFrameRgb666(const uint8_t* rgb666, uint8_t* dst, size_t dstCapacity,
+                                  size_t* bytesWritten) {
+    if (!ensureScratch()) return fail(bytesWritten, EncodeStatus::kInvalidSize);
+    int stride = packedStride_ != 0 ? packedStride_ : width_ * 3;
+    convertRgb666ToYuv420(rgb666, stride, width_, height_, scratchY_.data(), width_,
+                           scratchU_.data(), scratchV_.data(), width_ / 2);
+    return encodePicture(scratchY_.data(), width_, scratchU_.data(), scratchV_.data(),
+                          width_ / 2, dst, dstCapacity, bytesWritten);
+  }
+
+  /**
+   * Same as encodeFrameRgb888(), for RGB565 source data (uint16_t/pixel,
+   * 5-6-5 packed - matches decoder/mpg_rgb.h's toRGB565() convention). Row
+   * stride (in uint16_t entries) defaults to `width()` (tightly packed)
+   * unless overridden via setPackedStride().
+   */
+  EncodeStatus encodeFrameRgb565(const uint16_t* rgb565, uint8_t* dst, size_t dstCapacity,
+                                  size_t* bytesWritten) {
+    if (!ensureScratch()) return fail(bytesWritten, EncodeStatus::kInvalidSize);
+    int stride = packedStride_ != 0 ? packedStride_ : width_;
+    convertRgb565ToYuv420(rgb565, stride, width_, height_, scratchY_.data(), width_,
+                           scratchU_.data(), scratchV_.data(), width_ / 2);
+    return encodePicture(scratchY_.data(), width_, scratchU_.data(), scratchV_.data(),
+                          width_ / 2, dst, dstCapacity, bytesWritten);
+  }
+
+  /**
+   * Same as encodeFrameRgb888(), for YUYV-order packed YUV 4:2:2 source
+   * data (Y0 U0 Y1 V0 per horizontal pixel pair - the common
+   * camera-module convention, e.g. OV2640/OV7670 output). Row stride
+   * defaults to `width()*2` (tightly packed) unless overridden via
+   * setPackedStride().
+   */
+  EncodeStatus encodeFrameYuv422(const uint8_t* yuyv, uint8_t* dst, size_t dstCapacity,
+                                  size_t* bytesWritten) {
+    if (!ensureScratch()) return fail(bytesWritten, EncodeStatus::kInvalidSize);
+    int stride = packedStride_ != 0 ? packedStride_ : width_ * 2;
+    convertYuyv422ToYuv420(yuyv, stride, width_, height_, scratchY_.data(), width_,
+                            scratchU_.data(), scratchV_.data(), width_ / 2);
+    return encodePicture(scratchY_.data(), width_, scratchU_.data(), scratchV_.data(),
+                          width_ / 2, dst, dstCapacity, bytesWritten);
+  }
+
+  /**
    * Encodes one I-picture from raw YUV 4:2:0 planar source data (three
    * separate planes/strides, matching TinyMPGDecoder's own y()/u()/v()
    * convention) into `dst`. Requires a prior successful setSize()/setQp()
@@ -165,6 +263,44 @@ class Encoder {
   }
 
  private:
+  /**
+   * Lazily (re)allocates the scratch YUV 4:2:0 planes the
+   * encodeFrameRgb888()/encodeFrameRgb666()/encodeFrameRgb565()/
+   * encodeFrameYuv422() overloads convert into, sized to the current
+   * width_/height_. Re-allocates if setSize() changed the dimensions
+   * since the last call (tracked via scratchWidth_/scratchHeight_) -
+   * everything else in this class allocates at most once, but these
+   * scratch planes reasonably need to track setSize() being called more
+   * than once with different dimensions on a single long-lived Encoder
+   * instance. Returns false if width_/height_ aren't set yet, or if an
+   * allocation failed (out of memory - see StdAllocator.h).
+   */
+  bool ensureScratch() {
+    if (width_ <= 0 || height_ <= 0) return false;
+    if (!scratchY_.empty() && scratchWidth_ == width_ && scratchHeight_ == height_) return true;
+    scratchY_.release();
+    scratchU_.release();
+    scratchV_.release();
+    bool ok = scratchY_.allocate((size_t)width_ * height_) &&
+              scratchU_.allocate((size_t)(width_ / 2) * (height_ / 2)) &&
+              scratchV_.allocate((size_t)(width_ / 2) * (height_ / 2));
+    if (!ok) {
+      scratchY_.release();
+      scratchU_.release();
+      scratchV_.release();
+      return false;
+    }
+    scratchWidth_ = width_;
+    scratchHeight_ = height_;
+    return true;
+  }
+
+  /// Convenience for the RGB/YUV422 overloads' early-out failure paths.
+  EncodeStatus fail(size_t* bytesWritten, EncodeStatus status) {
+    *bytesWritten = 0;
+    return status;
+  }
+
   int width_ = 0, height_ = 0;
   int mbWidth_ = 0, mbHeight_ = 0;
   int maxWidth_ = MPG_MAX_WIDTH;
@@ -172,6 +308,10 @@ class Encoder {
   int qscale_ = 0;
   uint8_t aspectRatioCode_ = 1;  // square pixels, no aspect correction
   uint8_t frameRateCode_ = 3;    // 25fps default, see setFrameRate()
+  int packedStride_ = 0;         // 0 = use each overload's own tightly-packed default
+
+  Buffer<Allocator> scratchY_, scratchU_, scratchV_;
+  int scratchWidth_ = 0, scratchHeight_ = 0;
 };
 
 }  // namespace tinympg
