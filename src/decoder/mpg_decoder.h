@@ -211,6 +211,23 @@ class Decoder {
   int maxHeight() const { return maxHeight_; }
 
   /**
+   * When set, P-pictures are discarded as soon as their picture_header is
+   * parsed (codingType == 2, clause 6.3.9) - none of their slices are
+   * decoded, and next() never returns a status for them at all (not even
+   * kUnsupported - unlike a genuinely unsupported feature, this is a
+   * caller-requested policy, not a bitstream problem). refFuture_/
+   * haveAnchor_ are left exactly as they were, so whatever anchor is
+   * already held keeps serving as the reference for whatever picture
+   * needs one next - a P-picture chained off the ignored one, or a
+   * B-picture that would otherwise have referenced it, ends up predicting
+   * from an older anchor instead, which is an inherent, accepted
+   * consequence of skipping frames this way, not a bug. I- and B-pictures
+   * are unaffected. Off (decode everything) by default.
+   */
+  void setIgnorePFrames(bool active) { ignorePFrames_ = active; }
+  bool ignorePFrames() const { return ignorePFrames_; }
+
+  /**
    * Feeds one buffer of MPEG-1 video elementary stream data (start-code
    * delimited, see the file comment) and prepares to decode it one unit
    * at a time via next(). Call setInput() again once inputExhausted() is
@@ -298,6 +315,16 @@ class Decoder {
         BitReader br(u.data, u.size);
         PictureInfo pic;
         if (!parsePictureHeader(br, &pic)) return DecodeStatus::kError;
+        if (pic.codingType == 2 && ignorePFrames_) {
+          // Deliberately discard this P-picture without decoding it (see
+          // setIgnorePFrames()) - reuses skipPicture_, the same mechanism
+          // an unsupported picture type uses below to drop its slices,
+          // but silently (no status returned, loop just keeps going)
+          // since this isn't a bitstream problem.
+          skipPicture_ = true;
+          pictureInProgress_ = false;
+          continue;
+        }
         if (pic.codingType < 1 || pic.codingType > 3) {  // not I, P, or B (D not implemented, see docs/scope.md)
           skipPicture_ = true;
           pictureInProgress_ = false;
@@ -667,6 +694,7 @@ class Decoder {
 
   int maxWidth_ = MPG_MAX_WIDTH;
   int maxHeight_ = MPG_MAX_HEIGHT;
+  bool ignorePFrames_ = false;  ///< see setIgnorePFrames() - a caller policy, not stream state, so end() doesn't reset it (matches maxWidth_/maxHeight_)
 };
 
 }  // namespace tinympg

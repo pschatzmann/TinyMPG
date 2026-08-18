@@ -105,6 +105,13 @@ class TinyMPGDecoder {
   /// The current allocation-ceiling height - see setMaxDimension().
   int maxHeight() const { return decoder_.maxHeight(); }
 
+  /// See Decoder::setIgnorePFrames() - when set, P-pictures are silently
+  /// discarded (no slices decoded, no callback fired, no error status)
+  /// instead of being decoded; I- and B-pictures are unaffected. Off by
+  /// default.
+  void setIgnorePFrames(bool active) { decoder_.setIgnorePFrames(active); }
+  bool ignorePFrames() const { return decoder_.ignorePFrames(); }
+
   /**
    * Reserves this decoder's picture buffer up front instead of the
    * default allocate-on-first-decode behavior. Call once, typically from

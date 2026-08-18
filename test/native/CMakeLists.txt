@@ -7,6 +7,7 @@ set(TINYMPG_TESTS
     test_headers
     test_decode_iframe
     test_decode_pframe
+    test_decode_ignore_pframes
     test_decode_bframe
     test_alloc_failure
     test_encode_iframe
