@@ -149,9 +149,26 @@ class TinyMPGDecoder {
    * the buffer is fully drained with nothing pending, or
    * kUnsupported/kError/kAllocationError if decoding stopped early because
    * of one - same value as lastStatus() would give right after this call.
+   *
+   * `isLastChunk` (default true) - see Decoder::setInput() (decoder/
+   * mpg_decoder.h) for the full rationale. Leave it at the default when
+   * `data` is one self-contained buffer (a whole clip/picture at a time,
+   * as every example/test in this project does). Pass false when
+   * forwarding a live/container-demuxed stream (e.g. arduino-audio-tools'
+   * DemuxerMPG) in chunks that might split a picture_header or slice
+   * across separate write() calls - a unit that isn't provably complete
+   * yet is held internally and completed by a later write() call instead
+   * of being processed prematurely or having its tail silently dropped.
+   * If internally carrying that data over requires an allocation that
+   * fails, this returns kAllocationError (same as a picture-buffer
+   * allocation failure - see StdAllocator.h) without decoding anything
+   * from `data`.
    */
-  Status write(const uint8_t* data, size_t size) {
-    decoder_.setInput(data, size);
+  Status write(const uint8_t* data, size_t size, bool isLastChunk = true) {
+    if (!decoder_.setInput(data, size, isLastChunk)) {
+      lastStatus_ = Status::kAllocationError;
+      return lastStatus_;
+    }
     while (true) {
       DecodeStatus raw = decoder_.next();
       if (raw == DecodeStatus::kOk) {

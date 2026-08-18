@@ -87,6 +87,37 @@
  * B-pictures) since the decoder has no way to know in advance whether
  * one is coming. Total frame *count* delivered is unaffected - only the
  * timing of the last one or two next()/write() calls that produce it.
+ *
+ * ## Streaming/incremental input
+ *
+ * setInput()'s original contract (still the default: `isLastChunk=true`)
+ * is that reaching the end of the buffer it's given always means "this
+ * unit is complete" - correct for a self-contained buffer (one whole
+ * clip/picture at a time, the way every example/test in this project
+ * feeds it), but wrong for a caller forwarding a container-demuxed
+ * stream in chunks that don't align to start-code-unit boundaries (found
+ * via real-world testing: arduino-audio-tools' DemuxerMPG delivers
+ * unbounded video PES data to the video decoder in whatever increments
+ * happen to be buffered, not one complete access unit at a time - see
+ * that project's ContainerMPG.h::continuePayload()). Feeding such
+ * boundary-split data through the `isLastChunk=true` (default) contract
+ * doesn't just fail cleanly - it can silently reconstruct a picture with
+ * whole rows of stale/wrong macroblocks (the picture's true final slice
+ * got dropped mid-decode, but a subsequent picture_header still
+ * finalizes and releases it for display as if nothing were missing).
+ *
+ * Passing `isLastChunk=false` switches to real incremental parsing
+ * instead: a unit that can't yet be proven complete (StartUnit::complete
+ * is false - simply running out of buffer, not a genuine following start
+ * code) is held back in `carry_` (see CarryBuffer) rather than processed
+ * or discarded, and completed by whatever setInput() call provides the
+ * rest of its bytes - however many calls that takes. pictureInProgress_/
+ * skipPicture_/etc. are untouched while waiting, so a picture (or an
+ * ignored P-picture's header) paused mid-unit resumes exactly where it
+ * left off once its data is complete. The caller decides `isLastChunk`
+ * per call - true for a self-contained buffer (unchanged default
+ * behavior), false while more of a live/container stream is still to
+ * come.
  */
 
 namespace tinympg {
@@ -118,6 +149,16 @@ struct StartUnit {
   const uint8_t* data = nullptr;
   size_t size = 0;
   size_t unitEnd = 0;  ///< offset (from the scanned buffer's start) one past this unit's data - see StartCodeReader::advance()
+  /**
+   * True if `unitEnd` was determined by finding a genuine subsequent start
+   * code (this unit is definitely whole); false if it was determined by
+   * simply running out of buffer (`unitEnd == size_`) - which could mean
+   * this really is the stream's final unit, *or* that the rest of it just
+   * hasn't arrived yet in a caller feeding data incrementally (see
+   * Decoder::setInput()'s `isLastChunk` parameter, which decides how this
+   * flag is interpreted).
+   */
+  bool complete = false;
 };
 
 /**
@@ -139,10 +180,11 @@ class StartCodeReader {
   /**
    * Finds the next start code at or after the current position and fills
    * `unit` with its type and payload span (bounded by the *following*
-   * start code, or the end of the buffer). Returns false (leaving `unit`
-   * untouched) once no further start code is found. Safe to call
-   * repeatedly without an intervening advance() - always returns the same
-   * unit until advance() is called.
+   * start code, or the end of the buffer - see StartUnit::complete for how
+   * to tell those two cases apart). Returns false (leaving `unit`
+   * untouched) once not even one complete start code (00 00 01 XX) is
+   * available yet. Safe to call repeatedly without an intervening
+   * advance() - always returns the same unit until advance() is called.
    */
   bool peek(StartUnit* unit) const {
     size_t codeStart;
@@ -151,16 +193,25 @@ class StartCodeReader {
     if (typePos >= size_) return false;  // truncated start code, no type byte yet
     size_t dataStart = typePos + 1;
     size_t nextCodeStart;
-    size_t dataEnd = findStartCode(dataStart, &nextCodeStart) ? nextCodeStart : size_;
+    bool foundNext = findStartCode(dataStart, &nextCodeStart);
+    size_t dataEnd = foundNext ? nextCodeStart : size_;
     unit->type = buf_[typePos];
     unit->data = buf_ + dataStart;
     unit->size = dataEnd - dataStart;
     unit->unitEnd = dataEnd;
+    unit->complete = foundNext;
     return true;
   }
 
   /// Commits to (consumes) the unit most recently returned by peek().
   void advance(const StartUnit& unit) { pos_ = unit.unitEnd; }
+
+  /// Bytes at or after the current (unconsumed) read position - what a
+  /// caller feeding data incrementally needs to preserve across calls
+  /// whenever peek() couldn't find a complete unit yet (see
+  /// Decoder::setInput()'s `isLastChunk` parameter).
+  const uint8_t* remainingData() const { return buf_ + pos_; }
+  size_t remainingSize() const { return size_ - pos_; }
 
  private:
   bool findStartCode(size_t from, size_t* codeStart) const {
@@ -176,6 +227,84 @@ class StartCodeReader {
   const uint8_t* buf_ = nullptr;
   size_t size_ = 0;
   size_t pos_ = 0;
+};
+
+/**
+ * Owns a copy of whatever tail bytes of an incomplete start-code unit need
+ * to survive across separate Decoder::setInput() calls (see that method's
+ * `isLastChunk` parameter) - the caller's own buffer for those bytes isn't
+ * guaranteed to remain valid once its write()/setInput() call returns, so
+ * they can't just be referenced in place the way a *complete* unit's bytes
+ * are (see StartCodeReader's own comment on the normal zero-copy case).
+ * No-throw allocation-failure handling, same discipline as Buffer (see
+ * common/mpg_frame.h's file comment) - `assign()`/`append()` return false,
+ * existing contents left untouched, rather than crashing or leaving this
+ * object half-updated.
+ */
+template <typename Allocator>
+class CarryBuffer {
+ public:
+  ~CarryBuffer() { clear(); }
+
+  const uint8_t* data() const { return data_; }
+  size_t size() const { return size_; }
+  bool empty() const { return size_ == 0; }
+
+  /// Replaces this buffer's contents with `src[0..n)`. `src` may alias
+  /// this buffer's own current data() (the common case: trimming down to
+  /// just the still-unconsumed tail of what this buffer already holds).
+  bool assign(const uint8_t* src, size_t n) {
+    if (n == 0) {
+      clear();
+      return true;
+    }
+    uint8_t* p = tryAllocate(n);
+    if (!p) return false;
+    memcpy(p, src, n);  // p is always a fresh allocation, never aliases src
+    clear();
+    data_ = p;
+    size_ = n;
+    return true;
+  }
+
+  /// Appends `src[0..n)` after this buffer's current contents.
+  bool append(const uint8_t* src, size_t n) {
+    if (n == 0) return true;
+    size_t newSize = size_ + n;
+    uint8_t* p = tryAllocate(newSize);
+    if (!p) return false;
+    if (data_) memcpy(p, data_, size_);
+    memcpy(p + size_, src, n);
+    clear();
+    data_ = p;
+    size_ = newSize;
+    return true;
+  }
+
+  void clear() {
+    if (data_) {
+      alloc_.deallocate(data_, size_);
+      data_ = nullptr;
+      size_ = 0;
+    }
+  }
+
+ private:
+  uint8_t* tryAllocate(size_t n) {
+#if __cpp_exceptions
+    try {
+      return alloc_.allocate(n);
+    } catch (...) {
+      return nullptr;
+    }
+#else
+    return alloc_.allocate(n);
+#endif
+  }
+
+  uint8_t* data_ = nullptr;
+  size_t size_ = 0;
+  Allocator alloc_;
 };
 
 }  // namespace detail
@@ -232,10 +361,43 @@ class Decoder {
    * delimited, see the file comment) and prepares to decode it one unit
    * at a time via next(). Call setInput() again once inputExhausted() is
    * true; there is no separate reset().
+   *
+   * `isLastChunk` (default true, matching this method's original
+   * single-call contract) tells next() how to treat a unit whose end
+   * can't be determined because this buffer simply runs out first (clause
+   * 2.4.3.1 doesn't require a trailing marker after a stream's last
+   * unit, so this is indistinguishable from "more data is coming" without
+   * the caller saying which it is): true treats reaching the buffer's end
+   * as that unit being complete (today's original behavior - correct for
+   * a self-contained buffer, e.g. one whole clip/picture per call, the
+   * way every example/test in this project uses it). Pass false when
+   * feeding a live/container-demuxed stream in caller-chosen chunks that
+   * may not align to start-code-unit boundaries (e.g. DemuxerMPG's PES
+   * packetization, see docs/decoding.md's "Streaming/incremental input"
+   * section) - an incomplete trailing unit is then held back internally
+   * and completed by the *next* setInput() call's data instead of being
+   * processed prematurely (or having its tail silently dropped). Returns
+   * false (without changing any decoder state) only if internally
+   * carrying over a still-incomplete unit's bytes from a previous
+   * isLastChunk=false call required an allocation that failed - see
+   * StdAllocator.h; next() also starts reporting kAllocationError once
+   * that's happened, so checking this return value is optional but
+   * surfaces the failure a call earlier.
    */
-  void setInput(const uint8_t* data, size_t size) {
-    reader_.reset(data, size);
+  bool setInput(const uint8_t* data, size_t size, bool isLastChunk = true) {
+    isLastChunk_ = isLastChunk;
+    if (!carry_.empty()) {
+      if (!carry_.append(data, size)) {
+        pendingAllocationError_ = true;
+        return false;
+      }
+      reader_.reset(carry_.data(), carry_.size());
+    } else {
+      reader_.reset(data, size);
+    }
     inputExhausted_ = false;
+    pendingAllocationError_ = false;
+    return true;
   }
 
   /// True once next() has found no further start codes in the current input buffer.
@@ -252,9 +414,33 @@ class Decoder {
    * repeatedly to drain the input set by setInput().
    */
   DecodeStatus next() {
+    if (pendingAllocationError_) return DecodeStatus::kAllocationError;
     for (;;) {
       detail::StartUnit u;
-      if (!reader_.peek(&u)) {
+      bool found = reader_.peek(&u);
+
+      /*
+       * Streaming mode (isLastChunk_ == false, see setInput()): a unit
+       * whose end couldn't be determined - either none was found at all,
+       * or peek() only found where it *starts* - might simply be waiting
+       * on bytes this decoder hasn't been given yet, not actually
+       * finished. Hold everything from here on (reader_.remainingData())
+       * in carry_ and wait for the next setInput() call to complete it,
+       * rather than either processing a truncated unit or discarding its
+       * tail (see the file comment's "Streaming/incremental input", added
+       * once real-world DemuxerMPG-fed playback showed this could
+       * silently corrupt whichever picture straddled a chunk boundary).
+       */
+      if (!isLastChunk_ && (!found || !u.complete)) {
+        if (!carry_.assign(reader_.remainingData(), reader_.remainingSize())) {
+          pendingAllocationError_ = true;
+          return DecodeStatus::kAllocationError;
+        }
+        inputExhausted_ = true;
+        return DecodeStatus::kNeedMoreData;
+      }
+
+      if (!found) {
         inputExhausted_ = true;
         if (pictureInProgress_) {
           DecodeStatus s = finalizePicture();
@@ -290,6 +476,13 @@ class Decoder {
         return DecodeStatus::kNeedMoreData;
       }
 
+      /*
+       * Reached with a unit in hand - either genuinely complete
+       * (u.complete), or (isLastChunk_ == true and) simply running out of
+       * buffer at this unit, which clause 2.4.3.1 allows for the true
+       * last unit of a stream with no trailing marker required - the
+       * original, single-call contract this branch preserves unchanged.
+       */
       bool terminatesPicture = u.type == detail::kStartCodePicture ||
                                 u.type == detail::kStartCodeGroupStart ||
                                 u.type == detail::kStartCodeSequenceHeader ||
@@ -420,6 +613,9 @@ class Decoder {
     skipPicture_ = false;
     sliceSeen_ = false;
     inputExhausted_ = false;
+    carry_.clear();
+    isLastChunk_ = true;
+    pendingAllocationError_ = false;
   }
 
  private:
@@ -669,6 +865,9 @@ class Decoder {
 
   detail::StartCodeReader reader_;
   bool inputExhausted_ = false;
+  detail::CarryBuffer<Allocator> carry_;  ///< see setInput()'s `isLastChunk` parameter
+  bool isLastChunk_ = true;
+  bool pendingAllocationError_ = false;  ///< a carry_ grow/trim failed - see setInput()/next()
 
   SequenceInfo seq_;
   bool haveSeq_ = false;

@@ -65,13 +65,78 @@ Feeding it from `arduino-audio-tools`' `DemuxerMPG` (`ContainerMPG.h`):
 ```cpp
 DemuxerMPG demuxer;
 TinyMPGDecoder<> decoder;
-// wire decoder as demuxer's video sink, e.g. via a small VideoOutput
-// adapter (exact glue code lives in arduino-audio-tools' future CodecMPG.h,
-// mirroring how CodecH264.h wraps TinyH264Decoder today)
-demuxer.setOutputVideo(decoderAdapter);
+// MPGDecoder (arduino-audio-tools' AudioTools/Video/CodecMPG.h) wraps
+// TinyMPGDecoder as demuxer's video sink, mirroring how CodecH264.h wraps
+// TinyH264Decoder
+demuxer.setOutputVideo(mpgDecoderWrapper);
 demuxer.begin();
 demuxer.write(mpgProgramStreamData, len);
 ```
+
+## Streaming/incremental input
+
+`write(data, size, isLastChunk)`'s third parameter defaults to `true`,
+matching the usage above: `data` is treated as one self-contained buffer
+(a whole clip, or at least whole pictures, per call), and reaching the
+end of it while a picture_header or slice is still open is taken to mean
+that unit is complete - correct for a buffer with nothing more coming
+after it.
+
+That assumption breaks for a real container-demuxed stream fed through
+in chunks that don't line up with picture/slice boundaries - concretely,
+`DemuxerMPG` forwards unbounded video PES data to its video sink in
+whatever increments happen to be buffered, not one whole access unit at
+a time (see `ContainerMPG.h`'s `continuePayload()`). Feeding that through
+`write()` with the default `isLastChunk=true` doesn't fail cleanly: it
+can silently reconstruct a picture with whole rows of stale macroblocks
+where its true final slice got cut off mid-buffer, and interacts
+especially badly with `setIgnorePFrames()` (see "Skipping P-pictures"
+below), which depends on cleanly parsing a picture_header to decide
+whether to skip it.
+
+Pass `isLastChunk=false` for every chunk of such a stream except
+(optionally) the very last one:
+
+```cpp
+// data/len is whatever DemuxerMPG happened to buffer for this call - not
+// necessarily a whole picture.
+decoder.write(data, len, /*isLastChunk=*/false);
+```
+
+A unit that can't yet be proven complete is held internally (not
+processed, not discarded) and completed by whatever later `write()` call
+provides the rest of its bytes, however many calls that takes -
+`onFrame()` still only fires once a picture is genuinely fully decoded.
+This can fail with `Status::kAllocationError` if internally carrying
+those bytes over requires an allocation that fails (see "Allocation
+failure handling" below) - check `hasError()` the same way as any other
+`write()` call. See `mpg_decoder.h`'s "Streaming/incremental input" file
+comment for the full mechanics.
+
+## Skipping P-pictures
+
+`decoder.setIgnorePFrames(true)` discards every P-picture as soon as its
+picture_header is parsed - none of its slices are decoded, no `onFrame()`
+callback fires for it, and it's silently dropped rather than reported as
+an error. I- and B-pictures are unaffected. Off by default.
+
+```cpp
+decoder.setIgnorePFrames(true);  // decode only I- (and, if present, B-)pictures
+```
+
+Two things worth knowing before reaching for this:
+
+- A P-picture chained off an ignored one, or a B-picture that would have
+  referenced it, ends up predicting from whichever anchor is still held
+  instead - an accepted consequence of skipping frames this way, not a
+  bug, but it means picture quality/timing can look different from just
+  "the same video with fewer frames."
+- It's fed by the same `write()` calls as everything else, so the
+  streaming-input caveat above applies here too - in fact this is
+  exactly the combination (real DemuxerMPG-fed input, `isLastChunk`
+  defaulted to `true`) that surfaced the streaming-input bug in the
+  first place, since a mis-parsed, boundary-split picture_header can
+  make this feature skip - or fail to skip - the wrong picture.
 
 ## Accessing pixel data
 
